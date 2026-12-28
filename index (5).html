@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Monkey Chase VR</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  #device {
+    position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+    z-index: 9999; background: rgba(16, 42, 67, 0.85); color: #ffffff;
+    font: bold 16px sans-serif; padding: 8px 16px; border-radius: 20px;
+  }
+</style>
+<script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
+<script>
+// ---------- Settings you can tune ----------
+var OFFSET = 0.6;      // how far the virtual ground is raised (makes you short)
+var HAND_R = 0.09;     // hand size
+var SKIN = 0.03;       // extra distance at which a hand still counts as touching
+var GRAVITY = -9.8;
+var MAX_SPEED = 7.5;   // top speed from an arm push
+var BOOST = 1.15;      // extra push power
+var ARENA = 19;        // arena radius
+var BOT_COUNT = 5;
+var BOT_RUN = 2.0;     // how fast monkeys flee
+var BOT_COLORS = ['#f59f00', '#4dabf7', '#b197fc', '#63e6be', '#ff8787'];
+
+// ---------- Gun settings ----------
+var GUN_TILT = 0;        // degrees: raise (+) or lower (-) the barrel
+var BULLET_SPEED = 16;
+var BULLET_DROP = -3;
+var BULLET_LIFE = 2.5;
+var BULLET_COUNT = 16;
+var BULLET_HIT = 0.6;
+
+// ---------- Color computer settings ----------
+var PC_X = 4, PC_Z = 7;            // where the computer stands
+var COLOR_STEP = 32;               // how much one + or - press changes a color
+var DEFAULT_COLOR = '#5c3d2e';
+var PRESETS = ['#5c3d2e', '#e03131', '#1c7ed6', '#2f9e44', '#f08c00', '#f8f9fa'];
+var CH_COLORS = ['#ff6b6b', '#51cf66', '#4dabf7'];
+
+// x, y, z (center), width, height, depth, color
+var BOXES = [
+  [0, 2, 0, 2, 4, 2, '#8d6e63'],
+  [6, 0.5, -4, 3, 1, 3, '#a1887f'],
+  [-7, 0.75, 3, 3, 1.5, 3, '#a1887f'],
+  [-3, 1, -9, 4, 2, 2, '#8d6e63'],
+  [10, 1.5, 5, 1.2, 3, 1.2, '#6d4c41'],
+  [-11, 1.5, -5, 1.2, 3, 1.2, '#6d4c41'],
+  [8, 0.3, 11, 2.5, 0.6, 2.5, '#bcaaa4'],
+  [-9, 0.4, 11, 2, 0.8, 2, '#bcaaa4'],
+  [PC_X, 0.3, PC_Z, 1.7, 0.6, 0.5, '#495057']   // the computer desk
+];
+
+// ---------- Device detection ----------
+var DEVICES = {
+  quest: { label: 'Meta Quest', tip: 'Tap the VR button. Push off the ground.\nTrigger = shoot. Touch the computer for colors' },
+  vr:    { label: 'VR headset', tip: 'Tap the VR button. Push off the ground.\nTrigger = shoot. Touch the computer for colors' },
+  pcvr:  { label: 'PC (VR ready)', tip: 'WASD + Space, F = shoot, C at computer = color\nor click the VR button for your headset' },
+  pcin:  { label: 'PC VR headset', tip: 'Push off the ground with your hands.\nTrigger = shoot. Touch the computer for colors' },
+  pc:    { label: 'PC', tip: 'Move: WASD   Jump: Space   Shoot: F\nPress C at the computer to change color' },
+  phone: { label: 'Phone', tip: 'You can look around here.\nUse a headset or PC to play' }
+};
+
+function detectDevice(cb) {
+  var ua = navigator.userAgent || '';
+  if (/OculusBrowser|Quest/i.test(ua)) { cb('quest'); return; }
+  if (/Pico|Wolvic|Mobile VR/i.test(ua)) { cb('vr'); return; }
+  if (/Android|iPhone|iPad|iPod/i.test(ua)) { cb('phone'); return; }
+  cb('pc');
+  if (navigator.xr && navigator.xr.isSessionSupported) {
+    navigator.xr.isSessionSupported('immersive-vr').then(function (ok) {
+      if (ok) cb('pcvr');
+    }).catch(function () {});
+  }
+}
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+// '#ff8800' or 'ff8800' -> [255, 136, 0], or null if it is not a color code
+function parseHex(s) {
+  var m = /^\s*#?([0-9a-f]{6})\s*$/i.exec(s || '');
+  if (!m) return null;
+  var n = parseInt(m[1], 16);
+  return [n >> 16, (n >> 8) & 255, n & 255];
+}
+function toHex(c) {
+  return '#' + ((1 << 24) + (c[0] << 16) + (c[1] << 8) + c[2]).toString(16).slice(1);
+}
+function monkeyHTML(cls, color) {
+  return '<a-sphere class="' + cls + '" radius="0.45" position="0 0.5 0" scale="1 1.1 0.9" color="' + color + '"></a-sphere>' +
+    '<a-sphere class="' + cls + '" radius="0.28" position="0 1.12 0.08" color="' + color + '"></a-sphere>' +
+    '<a-sphere radius="0.06" position="-0.1 1.18 0.33" color="#111111"></a-sphere>' +
+    '<a-sphere radius="0.06" position="0.1 1.18 0.33" color="#111111"></a-sphere>';
+}
+
+AFRAME.registerComponent('gorilla-game', {
+  init: function () {
+    var self = this;
+    this.ready = false;
+    this.keys = {};
+    this.started = false;
+    this.device = 'pc';
+    detectDevice(function (d) { self.setDevice(d); });
+    window.addEventListener('keydown', function (e) {
+      self.keys[e.code] = true;
+      self.started = true;
+      if (!self.ready || e.repeat) return;
+      if (e.code === 'KeyF') self.fire(self.cam.object3D, 0);
+      if (e.code === 'KeyC') self.typeColor();
+    });
+    window.addEventListener('keyup', function (e) { self.keys[e.code] = false; });
+    this.el.addEventListener('enter-vr', function () {
+      self.started = true;
+      if (self.device === 'pc' || self.device === 'pcvr') self.setDevice('pcin');
+    });
+    this.el.addEventListener('exit-vr', function () {
+      if (self.device === 'pcin') self.setDevice('pcvr');
+    });
+  },
+
+  setDevice: function (d) {
+    this.device = d;
+    var banner = document.querySelector('#device');
+    if (banner) banner.textContent = 'You are on: ' + DEVICES[d].label;
+  },
+
+  setup: function () {
+    var self = this;
+    var V = THREE.Vector3;
+    this.rig = document.querySelector('#rig');
+    this.cam = document.querySelector('#cam');
+    this.sign = document.querySelector('#sign');
+    this.world = document.querySelector('#world');
+    this.vel = new V();
+    this.startPos = new V();
+    this.head = new V();
+    this.hp = new V();
+    this.w = new V();
+    this.cn = new V();
+    this.fwd = new V();
+    this.measured = new V();
+    this.bp = new V();
+    this.bd = new V();
+    this.bq = new THREE.Quaternion();
+    this.cDepth = 0;
+    this.grounded = false;
+    this.time = 0;
+    this.best = 0;
+    this.roundOver = false;
+    this.restartIn = 0;
+    this.setDevice(this.device);
+
+    // Your saved color (if you picked one before)
+    var saved = null;
+    try { saved = parseHex(localStorage.getItem('monkeyColor')); } catch (e) {}
+    this.rgb = saved || parseHex(DEFAULT_COLOR);
+
+    // Hands (each one holds a gun)
+    this.hands = [];
+    ['#leftHand', '#rightHand'].forEach(function (id) {
+      var el = document.querySelector(id);
+      var hand = { el: el, active: false, was: false, prev: new V() };
+      el.object3D.visible = false;
+
+      var gun = document.createElement('a-entity');
+      gun.setAttribute('rotation', GUN_TILT + ' 0 0');
+      gun.innerHTML =
+        '<a-box position="0 0.02 -0.16" width="0.05" height="0.06" depth="0.26" color="#343a40"></a-box>' +
+        '<a-box position="0 0.02 -0.3" width="0.03" height="0.03" depth="0.04" color="#ffd43b"></a-box>';
+      el.appendChild(gun);
+
+      el.addEventListener('controllerconnected', function () {
+        hand.active = true; hand.was = false; el.object3D.visible = true;
+      });
+      el.addEventListener('controllerdisconnected', function () {
+        hand.active = false; hand.was = false; el.object3D.visible = false;
+      });
+      el.addEventListener('triggerdown', function () {
+        if (self.ready) self.fire(el.object3D, GUN_TILT * Math.PI / 180);
+      });
+      self.hands.push(hand);
+    });
+
+    // Obstacles
+    this.boxes = [];
+    BOXES.forEach(function (b) {
+      var el = document.createElement('a-box');
+      el.setAttribute('position', b[0] + ' ' + b[1] + ' ' + b[2]);
+      el.setAttribute('width', b[3]);
+      el.setAttribute('height', b[4]);
+      el.setAttribute('depth', b[5]);
+      el.setAttribute('color', b[6]);
+      self.world.appendChild(el);
+      self.boxes.push({
+        min: new V(b[0] - b[3] / 2, b[1] - b[4] / 2, b[2] - b[5] / 2),
+        max: new V(b[0] + b[3] / 2, b[1] + b[4] / 2, b[2] + b[5] / 2)
+      });
+    });
+
+    // Monkeys
+    this.bots = [];
+    for (var i = 0; i < BOT_COUNT; i++) {
+      var color = BOT_COLORS[i % BOT_COLORS.length];
+      var el = document.createElement('a-entity');
+      el.innerHTML = monkeyHTML('fur', color);
+      this.world.appendChild(el);
+      this.bots.push({ el: el, color: color, pos: new V(), tagged: false, ang: 0, wander: 0, idle: false, hop: 0 });
+    }
+
+    // Shots
+    this.bullets = [];
+    for (var n = 0; n < BULLET_COUNT; n++) {
+      var be = document.createElement('a-sphere');
+      be.setAttribute('radius', 0.07);
+      be.setAttribute('color', '#ffd43b');
+      be.setAttribute('visible', 'false');
+      this.world.appendChild(be);
+      this.bullets.push({ el: be, pos: new V(), vel: new V(), life: 0 });
+    }
+
+    this.buildComputer();
+    this.setColor(this.rgb[0], this.rgb[1], this.rgb[2]);
+    this.resetRound();
+    this.ready = true;
+  },
+
+  // ---------- Color computer ----------
+  buildComputer: function () {
+    var self = this;
+    var hex = toHex(this.rgb);
+    var html = '';
+    this.buttons = [];
+
+    function add(ox, y, color, label, act) {
+      html += '<a-box position="' + ox + ' ' + y + ' 0.32" width="0.14" height="0.14" depth="0.03" color="' + color + '"></a-box>';
+      if (label) {
+        html += '<a-text value="' + label + '" align="center" width="3" color="#111111" position="' + ox + ' ' + y + ' 0.34"></a-text>';
+      }
+      self.buttons.push({ pos: new THREE.Vector3(PC_X + ox, y, PC_Z + 0.32), held: false, act: act });
+    }
+
+    // Ready-made colors
+    PRESETS.forEach(function (p, i) {
+      var c = parseHex(p);
+      add(-0.6 + i * 0.24, 1.3, p, '', function () { self.setColor(c[0], c[1], c[2]); });
+    });
+
+    // Red, green and blue: + and - buttons
+    ['R', 'G', 'B'].forEach(function (name, i) {
+      var ox = -0.4 + i * 0.4;
+      add(ox, 1.07, CH_COLORS[i], '+', function () { self.bump(i, COLOR_STEP); });
+      add(ox, 0.81, CH_COLORS[i], '-', function () { self.bump(i, -COLOR_STEP); });
+      html += '<a-text value="' + name + '" align="center" width="3" color="#ffffff" position="' + ox + ' 0.94 0.31"></a-text>';
+    });
+
+    var comp = document.createElement('a-entity');
+    comp.setAttribute('position', PC_X + ' 0 ' + PC_Z);
+    comp.innerHTML =
+      '<a-box position="0 1.15 0.25" width="1.5" height="0.9" depth="0.1" color="#212529"></a-box>' +
+      '<a-text class="code" value="YOUR COLOR ' + hex + '" align="center" width="2.4" color="#ffffff" position="0 1.5 0.31"></a-text>' +
+      '<a-text value="COLOR COMPUTER\nPC: press C to type a code" align="center" width="3" color="#102a43" position="0 1.85 0.25"></a-text>' +
+      html +
+      '<a-entity position="1.5 0 0.3">' + monkeyHTML('skin', hex) + '</a-entity>';
+    this.world.appendChild(comp);
+    this.codeText = comp.querySelector('.code');
+  },
+
+  // Change your color: hands, the preview monkey, and the code on the screen
+  setColor: function (r, g, b) {
+    this.rgb = [r, g, b];
+    var hex = toHex(this.rgb);
+    var parts = document.querySelectorAll('.skin');
+    for (var i = 0; i < parts.length; i++) parts[i].setAttribute('color', hex);
+    if (this.codeText) this.codeText.setAttribute('value', 'YOUR COLOR ' + hex);
+    try { localStorage.setItem('monkeyColor', hex); } catch (e) {}
+  },
+
+  bump: function (i, amount) {
+    var c = this.rgb.slice();
+    c[i] = clamp(c[i] + amount, 0, 255);
+    this.setColor(c[0], c[1], c[2]);
+  },
+
+  // PC only: type a color code while standing at the computer
+  typeColor: function () {
+    var dx = this.head.x - PC_X, dz = this.head.z - PC_Z;
+    if (dx * dx + dz * dz > 16) return;
+    var s = window.prompt('Type a color code, like #ff8800', toHex(this.rgb));
+    this.keys = {};
+    if (s === null) return;
+    var c = parseHex(s);
+    if (c) this.setColor(c[0], c[1], c[2]);
+    else window.alert('That is not a color code. Use 6 letters or numbers, like #ff8800');
+  },
+
+  updateComputer: function () {
+    for (var i = 0; i < this.buttons.length; i++) {
+      var bt = this.buttons[i];
+      var inside = false;
+      for (var j = 0; j < this.hands.length; j++) {
+        var h = this.hands[j];
+        if (h.active && h.prev.distanceTo(bt.pos) < 0.11) inside = true;
+      }
+      if (inside && !bt.held) bt.act();
+      bt.held = inside;
+    }
+  },
+
+  resetRound: function () {
+    for (var i = 0; i < this.bots.length; i++) {
+      var b = this.bots[i];
+      var a = Math.random() * Math.PI * 2;
+      var r = 6 + Math.random() * 9;
+      b.pos.set(Math.sin(a) * r, 0, -Math.abs(Math.cos(a) * r));
+      b.tagged = false;
+      b.wander = 0;
+      this.paint(b, b.color);
+    }
+    this.time = 0;
+    this.roundOver = false;
+  },
+
+  paint: function (bot, color) {
+    var parts = bot.el.querySelectorAll('.fur');
+    for (var i = 0; i < parts.length; i++) parts[i].setAttribute('color', color);
+  },
+
+  // ---------- Guns ----------
+  fire: function (obj, tilt) {
+    var b = null;
+    for (var i = 0; i < this.bullets.length; i++) {
+      if (this.bullets[i].life <= 0) { b = this.bullets[i]; break; }
+    }
+    if (!b) return;
+    obj.getWorldPosition(this.bp);
+    obj.getWorldQuaternion(this.bq);
+    this.bd.set(0, Math.sin(tilt), -Math.cos(tilt)).applyQuaternion(this.bq).normalize();
+    b.pos.copy(this.bp).addScaledVector(this.bd, 0.35);
+    b.vel.copy(this.bd).multiplyScalar(BULLET_SPEED);
+    b.life = BULLET_LIFE;
+    this.started = true;
+  },
+
+  updateBullets: function (dt) {
+    for (var i = 0; i < this.bullets.length; i++) {
+      var b = this.bullets[i];
+      var o = b.el.object3D;
+      if (b.life > 0) {
+        b.life -= dt;
+        b.vel.y += BULLET_DROP * dt;
+        b.pos.addScaledVector(b.vel, dt);
+        var p = b.pos;
+
+        // Hit a computer button (checks two points so fast shots do not skip it)
+        this.bd.copy(p).addScaledVector(b.vel, -dt * 0.5);
+        for (var q = 0; q < this.buttons.length && b.life > 0; q++) {
+          var bt = this.buttons[q];
+          if (p.distanceTo(bt.pos) < 0.12 || this.bd.distanceTo(bt.pos) < 0.12) {
+            bt.act();
+            b.life = 0;
+          }
+        }
+
+        // Hit the ground or flew out of the arena
+        if (p.y < 0 || p.x * p.x + p.z * p.z > (ARENA + 6) * (ARENA + 6)) b.life = 0;
+
+        // Hit a box
+        for (var k = 0; k < this.boxes.length && b.life > 0; k++) {
+          var bx = this.boxes[k];
+          if (p.x > bx.min.x && p.x < bx.max.x && p.y > bx.min.y && p.y < bx.max.y &&
+              p.z > bx.min.z && p.z < bx.max.z) b.life = 0;
+        }
+
+        // Hit a monkey
+        if (!this.roundOver) {
+          for (var j = 0; j < this.bots.length && b.life > 0; j++) {
+            var m = this.bots[j];
+            if (m.tagged) continue;
+            var dx = p.x - m.pos.x, dy = p.y - (0.7 + m.hop), dz = p.z - m.pos.z;
+            if (dx * dx + dy * dy + dz * dz < BULLET_HIT * BULLET_HIT) {
+              m.tagged = true;
+              m.hop = 0;
+              this.paint(m, '#e03131');
+              b.life = 0;
+            }
+          }
+        }
+      }
+      if (o) {
+        o.visible = b.life > 0;
+        if (b.life > 0) o.position.copy(b.pos);
+      }
+    }
+  },
+
+  // Is point p (a hand) touching the ground or a box? Fills this.cn and this.cDepth.
+  contact: function (p) {
+    var found = false, bestDepth = -Infinity, reach = HAND_R + SKIN;
+    if (p.y < reach) {
+      bestDepth = HAND_R - p.y;
+      this.cn.set(0, 1, 0);
+      found = true;
+    }
+    for (var i = 0; i < this.boxes.length; i++) {
+      var b = this.boxes[i];
+      var cx = clamp(p.x, b.min.x, b.max.x);
+      var cy = clamp(p.y, b.min.y, b.max.y);
+      var cz = clamp(p.z, b.min.z, b.max.z);
+      var dx = p.x - cx, dy = p.y - cy, dz = p.z - cz;
+      var len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (len > 0.000001) {
+        if (len < reach) {
+          var depth = HAND_R - len;
+          if (depth > bestDepth) {
+            bestDepth = depth;
+            this.cn.set(dx / len, dy / len, dz / len);
+            found = true;
+          }
+        }
+      } else {
+        var d = [p.x - b.min.x, b.max.x - p.x, p.y - b.min.y, b.max.y - p.y, p.z - b.min.z, b.max.z - p.z];
+        var m = 0;
+        for (var k = 1; k < 6; k++) if (d[k] < d[m]) m = k;
+        var depthIn = HAND_R + d[m];
+        if (depthIn > bestDepth) {
+          bestDepth = depthIn;
+          this.cn.set(m === 0 ? -1 : m === 1 ? 1 : 0, m === 2 ? -1 : m === 3 ? 1 : 0, m === 4 ? -1 : m === 5 ? 1 : 0);
+          found = true;
+        }
+      }
+    }
+    this.cDepth = bestDepth;
+    return found;
+  },
+
+  // Push a circle (x, z, radius R) out of a box footprint. Returns [dx, dz] or null.
+  pushOut: function (x, z, R, b) {
+    if (x <= b.min.x - R || x >= b.max.x + R || z <= b.min.z - R || z >= b.max.z + R) return null;
+    var l = x - (b.min.x - R), r = (b.max.x + R) - x;
+    var n = z - (b.min.z - R), f = (b.max.z + R) - z;
+    var m = Math.min(l, r, n, f);
+    if (m === l) return [-l, 0];
+    if (m === r) return [r, 0];
+    if (m === n) return [0, -n];
+    return [0, f];
+  },
+
+  tick: function (t, dtMs) {
+    if (!this.ready) { this.setup(); return; }
+    var dt = Math.min(dtMs / 1000, 0.05);
+    if (!dt) return;
+
+    var rigPos = this.rig.object3D.position;
+    var vel = this.vel;
+    var i, h, b;
+    this.startPos.copy(rigPos);
+
+    // --- Keyboard controls (PC) ---
+    if (this.grounded) {
+      var kx = (this.keys.KeyD || this.keys.ArrowRight ? 1 : 0) - (this.keys.KeyA || this.keys.ArrowLeft ? 1 : 0);
+      var kz = (this.keys.KeyW || this.keys.ArrowUp ? 1 : 0) - (this.keys.KeyS || this.keys.ArrowDown ? 1 : 0);
+      if (kx || kz) {
+        this.cam.object3D.getWorldDirection(this.fwd);
+        var fx = -this.fwd.x, fz = -this.fwd.z;
+        var fl = Math.sqrt(fx * fx + fz * fz) || 1;
+        fx /= fl; fz /= fl;
+        var mx = fx * kz - fz * kx;
+        var mz = fz * kz + fx * kx;
+        var ml = Math.sqrt(mx * mx + mz * mz) || 1;
+        vel.x = mx / ml * 4;
+        vel.z = mz / ml * 4;
+      }
+      if (this.keys.Space) vel.y = 5.5;
+    }
+
+    // --- Gravity and momentum ---
+    vel.y += GRAVITY * dt;
+    rigPos.addScaledVector(vel, dt);
+
+    // --- Hands push the body around ---
+    var anyContact = false;
+    for (i = 0; i < this.hands.length; i++) {
+      h = this.hands[i];
+      if (!h.active) continue;
+      h.el.object3D.getWorldPosition(this.hp);
+      if (this.contact(this.hp)) {
+        anyContact = true;
+        if (h.was) {
+          this.w.copy(this.hp).sub(h.prev);
+          this.w.addScaledVector(this.cn, -this.w.dot(this.cn));
+          if (this.w.length() > 0.3) this.w.setLength(0.3);
+          rigPos.sub(this.w);
+        }
+        rigPos.addScaledVector(this.cn, clamp(this.cDepth, 0, 0.25));
+        h.was = true;
+      } else {
+        h.was = false;
+      }
+    }
+
+    // --- Body against ground, boxes and the arena edge ---
+    this.grounded = false;
+    if (rigPos.y <= -OFFSET) {
+      rigPos.y = -OFFSET;
+      if (vel.y < 0) vel.y = 0;
+      this.grounded = true;
+    }
+    this.cam.object3D.getWorldPosition(this.head);
+    for (i = 0; i < this.boxes.length; i++) {
+      b = this.boxes[i];
+      var feet = rigPos.y + OFFSET;
+      if (feet >= b.max.y || this.head.y <= b.min.y) continue;
+      var push = this.pushOut(this.head.x, this.head.z, 0.2, b);
+      if (!push) continue;
+      if (feet > b.max.y - 0.35 && vel.y <= 0) {
+        rigPos.y = b.max.y - OFFSET;   // land on top
+        vel.y = 0;
+        this.grounded = true;
+      } else {
+        rigPos.x += push[0]; rigPos.z += push[1];
+        this.head.x += push[0]; this.head.z += push[1];
+        if (push[0] !== 0) vel.x = 0; else vel.z = 0;
+      }
+    }
+    var hr = Math.sqrt(this.head.x * this.head.x + this.head.z * this.head.z);
+    if (hr > ARENA) {
+      var s = ARENA / hr;
+      rigPos.x += this.head.x * s - this.head.x;
+      rigPos.z += this.head.z * s - this.head.z;
+      this.head.x *= s; this.head.z *= s;
+    }
+
+    // --- Work out speed for the next frame ---
+    if (anyContact) {
+      this.measured.copy(rigPos).sub(this.startPos).multiplyScalar(BOOST / dt);
+      if (this.measured.length() > MAX_SPEED) this.measured.setLength(MAX_SPEED);
+      vel.lerp(this.measured, 0.5);
+    } else if (this.grounded) {
+      var fr = Math.max(0, 1 - 6 * dt);
+      vel.x *= fr; vel.z *= fr;
+    }
+
+    // Remember where the hands ended up
+    for (i = 0; i < this.hands.length; i++) {
+      h = this.hands[i];
+      if (h.active) h.el.object3D.getWorldPosition(h.prev);
+    }
+    this.cam.object3D.getWorldPosition(this.head);
+
+    this.updateComputer();
+    this.updateBullets(dt);
+    this.updateBots(dt, t);
+    this.updateSign(dt);
+  },
+
+  updateBots: function (dt, t) {
+    var head = this.head;
+    var feetY = this.rig.object3D.position.y + OFFSET;
+    var left = 0;
+    for (var i = 0; i < this.bots.length; i++) {
+      var b = this.bots[i];
+      if (!b.tagged && !this.roundOver) {
+        var dx = b.pos.x - head.x, dz = b.pos.z - head.z;
+        var d = Math.sqrt(dx * dx + dz * dz) || 0.001;
+        var dirx, dirz, speed;
+        if (d < 7) {
+          dirx = dx / d; dirz = dz / d; speed = BOT_RUN;
+        } else {
+          b.wander -= dt;
+          if (b.wander <= 0) {
+            b.wander = 1 + Math.random() * 2;
+            b.ang = Math.random() * Math.PI * 2;
+            b.idle = Math.random() < 0.3;
+          }
+          dirx = Math.sin(b.ang); dirz = Math.cos(b.ang);
+          speed = b.idle ? 0 : 1.0;
+        }
+        var r = Math.sqrt(b.pos.x * b.pos.x + b.pos.z * b.pos.z);
+        if (r > 15) {
+          dirx -= b.pos.x / r * (r - 15) / 2;
+          dirz -= b.pos.z / r * (r - 15) / 2;
+          var dl = Math.sqrt(dirx * dirx + dirz * dirz) || 1;
+          dirx /= dl; dirz /= dl;
+        }
+        b.pos.x += dirx * speed * dt;
+        b.pos.z += dirz * speed * dt;
+        for (var k = 0; k < this.boxes.length; k++) {
+          var push = this.pushOut(b.pos.x, b.pos.z, 0.5, this.boxes[k]);
+          if (push) { b.pos.x += push[0]; b.pos.z += push[1]; }
+        }
+        r = Math.sqrt(b.pos.x * b.pos.x + b.pos.z * b.pos.z);
+        if (r > 18.5) { b.pos.x *= 18.5 / r; b.pos.z *= 18.5 / r; }
+        b.hop = speed > 0 ? Math.abs(Math.sin(t / 1000 * 8 + i)) * 0.25 : 0;
+        if (speed > 0) b.el.object3D.rotation.y = Math.atan2(dirx, dirz);
+
+        // Tagged by a hand?
+        var hit = false;
+        for (var j = 0; j < this.hands.length; j++) {
+          var h = this.hands[j];
+          if (!h.active) continue;
+          var ex = h.prev.x - b.pos.x, ey = h.prev.y - (0.7 + b.hop), ez = h.prev.z - b.pos.z;
+          if (ex * ex + ey * ey + ez * ez < 0.65 * 0.65) hit = true;
+        }
+        // On a PC (no hands): bump into the monkey
+        var bx = head.x - b.pos.x, bz = head.z - b.pos.z;
+        if (bx * bx + bz * bz < 0.9 * 0.9 && feetY < 1.6) hit = true;
+
+        if (hit && this.started) {
+          b.tagged = true;
+          b.hop = 0;
+          this.paint(b, '#e03131');
+        }
+      }
+      if (!b.tagged) left++;
+      b.el.object3D.position.set(b.pos.x, b.hop, b.pos.z);
+    }
+    this.left = left;
+  },
+
+  updateSign: function (dt) {
+    var dev = DEVICES[this.device];
+    var text;
+    if (this.roundOver) {
+      this.restartIn -= dt;
+      text = 'ALL TAGGED in ' + this.time.toFixed(1) + 's!\nBest: ' + this.best.toFixed(1) +
+             's\nNew round in ' + Math.max(0, Math.ceil(this.restartIn));
+      if (this.restartIn <= 0) this.resetRound();
+    } else if (!this.started) {
+      text = 'MONKEY CHASE\nYou are on: ' + dev.label + '\n' + dev.tip;
+    } else {
+      this.time += dt;
+      text = 'Monkeys left: ' + this.left + '\nTime: ' + this.time.toFixed(1) + 's\n[' + dev.label + ']';
+      if (this.left === 0) {
+        this.roundOver = true;
+        this.restartIn = 6;
+        if (this.best === 0 || this.time < this.best) this.best = this.time;
+      }
+    }
+    if (text !== this.lastText) {
+      this.sign.setAttribute('value', text);
+      this.lastText = text;
+    }
+    var sp = this.sign.object3D.position;
+    this.sign.object3D.rotation.y = Math.atan2(this.head.x - sp.x, this.head.z - sp.z);
+  }
+});
+</script>
+</head>
+<body>
+<div id="device">Checking your device...</div>
+
+<a-scene gorilla-game background="color: #9bd4ff">
+  <a-entity light="type: ambient; intensity: 0.8"></a-entity>
+  <a-entity light="type: directional; intensity: 0.7" position="2 6 3"></a-entity>
+
+  <a-circle rotation="-90 0 0" radius="20" color="#5a9e4b"></a-circle>
+  <a-ring rotation="-90 0 0" position="0 0.01 0" radius-inner="19" radius-outer="20" color="#2f6b2a"></a-ring>
+
+  <!-- Boxes, monkeys, shots and the computer are added here by the game -->
+  <a-entity id="world"></a-entity>
+
+  <a-text id="sign" value="MONKEY CHASE" align="center" width="14" color="#102a43" position="0 5.6 0"></a-text>
+
+  <a-entity id="rig" position="0 -0.6 10">
+    <a-camera id="cam" position="0 1.6 0" wasd-controls-enabled="false"></a-camera>
+
+    <a-entity id="leftHand"
+              oculus-touch-controls="hand: left; model: false"
+              vive-controls="hand: left; model: false"
+              valve-index-controls="hand: left; model: false">
+      <a-sphere class="skin" radius="0.09" color="#5c3d2e"></a-sphere>
+    </a-entity>
+
+    <a-entity id="rightHand"
+              oculus-touch-controls="hand: right; model: false"
+              vive-controls="hand: right; model: false"
+              valve-index-controls="hand: right; model: false">
+      <a-sphere class="skin" radius="0.09" color="#5c3d2e"></a-sphere>
+    </a-entity>
+  </a-entity>
+</a-scene>
+</body>
+</html>
